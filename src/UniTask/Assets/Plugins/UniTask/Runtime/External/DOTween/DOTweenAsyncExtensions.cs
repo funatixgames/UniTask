@@ -152,6 +152,11 @@ namespace Cysharp.Threading.Tasks
             CallbackType callbackType;
             bool canceled;
 
+            // DOTween invokes callbacks before its Kill/Complete operation has fully unwound.
+            // Hold adapter-owned completion to prevent await continuations from mutating DOTween reentrantly.
+            bool cancellationCallbackInProgress;
+            bool completionCallbackPending;
+
             TweenCallback originalCompleteAction;
             UniTaskCompletionSourceCore<AsyncUnit> core;
 
@@ -178,6 +183,8 @@ namespace Cysharp.Threading.Tasks
                 result.cancellationToken = cancellationToken;
                 result.callbackType = callbackType;
                 result.canceled = false;
+                result.cancellationCallbackInProgress = false;
+                result.completionCallbackPending = false;
 
                 switch (callbackType)
                 {
@@ -219,41 +226,59 @@ namespace Cysharp.Threading.Tasks
                     result.cancellationRegistration = cancellationToken.RegisterWithoutCaptureExecutionContext(x =>
                     {
                         var source = (TweenConfiguredSource)x;
-                        switch (source.cancelBehaviour)
+
+                        if (source.cancelBehaviour == TweenCancelBehaviour.CancelAwait)
                         {
-                            case TweenCancelBehaviour.Kill:
-                            default:
-                                source.tween.Kill(false);
-                                break;
-                            case TweenCancelBehaviour.KillAndCancelAwait:
-                                source.canceled = true;
-                                source.tween.Kill(false);
-                                break;
-                            case TweenCancelBehaviour.KillWithCompleteCallback:
-                                source.tween.Kill(true);
-                                break;
-                            case TweenCancelBehaviour.KillWithCompleteCallbackAndCancelAwait:
-                                source.canceled = true;
-                                source.tween.Kill(true);
-                                break;
-                            case TweenCancelBehaviour.Complete:
-                                source.tween.Complete(false);
-                                break;
-                            case TweenCancelBehaviour.CompleteAndCancelAwait:
-                                source.canceled = true;
-                                source.tween.Complete(false);
-                                break;
-                            case TweenCancelBehaviour.CompleteWithSequenceCallback:
-                                source.tween.Complete(true);
-                                break;
-                            case TweenCancelBehaviour.CompleteWithSequenceCallbackAndCancelAwait:
-                                source.canceled = true;
-                                source.tween.Complete(true);
-                                break;
-                            case TweenCancelBehaviour.CancelAwait:
-                                source.RestoreOriginalCallback();
-                                source.core.TrySetCanceled(source.cancellationToken);
-                                break;
+                            source.RestoreOriginalCallback();
+                            source.core.TrySetCanceled(source.cancellationToken);
+                            return;
+                        }
+
+                        source.cancellationCallbackInProgress = true;
+                        try
+                        {
+                            switch (source.cancelBehaviour)
+                            {
+                                case TweenCancelBehaviour.Kill:
+                                default:
+                                    source.tween.Kill(false);
+                                    break;
+                                case TweenCancelBehaviour.KillAndCancelAwait:
+                                    source.canceled = true;
+                                    source.tween.Kill(false);
+                                    break;
+                                case TweenCancelBehaviour.KillWithCompleteCallback:
+                                    source.tween.Kill(true);
+                                    break;
+                                case TweenCancelBehaviour.KillWithCompleteCallbackAndCancelAwait:
+                                    source.canceled = true;
+                                    source.tween.Kill(true);
+                                    break;
+                                case TweenCancelBehaviour.Complete:
+                                    source.tween.Complete(false);
+                                    break;
+                                case TweenCancelBehaviour.CompleteAndCancelAwait:
+                                    source.canceled = true;
+                                    source.tween.Complete(false);
+                                    break;
+                                case TweenCancelBehaviour.CompleteWithSequenceCallback:
+                                    source.tween.Complete(true);
+                                    break;
+                                case TweenCancelBehaviour.CompleteWithSequenceCallbackAndCancelAwait:
+                                    source.canceled = true;
+                                    source.tween.Complete(true);
+                                    break;
+                            }
+                        }
+                        finally
+                        {
+                            source.cancellationCallbackInProgress = false;
+                        }
+
+                        if (source.completionCallbackPending)
+                        {
+                            source.completionCallbackPending = false;
+                            source.CompleteTask();
                         }
                     }, result);
                 }
@@ -265,6 +290,17 @@ namespace Cysharp.Threading.Tasks
             }
 
             void OnCompleteCallbackDelegate()
+            {
+                if (cancellationCallbackInProgress)
+                {
+                    completionCallbackPending = true;
+                    return;
+                }
+
+                CompleteTask();
+            }
+
+            void CompleteTask()
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
